@@ -129,6 +129,9 @@ function props(env) {
       amount: env.EXPENSE_AMOUNT_PROP || "amount",
       subject: env.EXPENSE_SUBJECT_PROP || "Subject",
       done: env.EXPENSE_DONE_PROP || "입력완료",
+      place: env.EXPENSE_PLACE_PROP || "장소",        // 텍스트
+      kind: env.EXPENSE_KIND_PROP || "공유 분류",     // 선택: 공유 지출 안에서의 분류 (Subject와 별개)
+      share: env.EXPENSE_SHARE_PROP || "누구 몫",     // 선택: 사람 이름 또는 '반반'
     },
     project: {
       title: env.PROJECT_TITLE_PROP || "프로젝트 이름",
@@ -145,6 +148,8 @@ function props(env) {
 // 가계부 공유 범위 기본값: '공유' 카테고리
 function scopeName(env) { return env.SHARE_SCOPE_NAME || "공유"; }
 const KINDS = ["일정", "하자·AS"];
+const EXPENSE_KINDS = ["식비", "생활", "주거", "교통", "의료", "기타"];
+const SPLIT = "반반";
 const MEMO_MAX = 2000;
 
 async function readBody(request) {
@@ -167,7 +172,8 @@ async function getConfig(env) {
     ownerName: "관리자",
     categories: [scopeName(env)], // 기본: '공유' 카테고리만
     defaultScheduleCategory: "",
-    hiddenProjects: [],           // 이 프로젝트에 연결된 일정은 체크 없이도 공유 안 함 (프로젝트 페이지 id, 대시 없이)
+    expenseKinds: EXPENSE_KINDS,  // 공유 지출의 '공유 분류' 목록 (Subject 범위와 별개)
+    hiddenProjects: [],         // 이 프로젝트에 연결된 일정은 체크 없이도 공유 안 함 (프로젝트 페이지 id, 대시 없이)
     members: [],                  // [{ name, salt, hash }]
     ...(raw || {}),
   };
@@ -178,8 +184,14 @@ function publicConfig(config) {
     appName: config.appName,
     ownerName: config.ownerName,
     categories: config.categories,
-    people: [config.ownerName, ...config.members.map(m => m.name)],
+    expenseKinds: config.expenseKinds,
+    shares: [...peopleOf(config), SPLIT],
+    people: peopleOf(config),
   };
+}
+
+function peopleOf(config) {
+  return [config.ownerName, ...config.members.map(m => m.name)];
 }
 
 function adminView(config) {
@@ -305,6 +317,10 @@ async function saveAdminConfig(request, env) {
 
   if (Array.isArray(body.categories)) {
     config.categories = [...new Set(body.categories.map(c => clean(c, 60)).filter(Boolean))];
+  }
+
+  if (Array.isArray(body.expenseKinds)) {
+    config.expenseKinds = [...new Set(body.expenseKinds.map(c => clean(c, 40)).filter(Boolean))].slice(0, 30);
   }
 
   // members: [{ name, code?, siniId? }] — code가 있으면 새로 설정, 없으면 기존 코드 유지
@@ -793,6 +809,9 @@ function mapExpense(page, env, config) {
     date: readDate(p, P.expense.date).date,
     amount: readNumber(p, P.expense.amount),
     category: readText(p, P.expense.subject),
+    kind: readText(p, P.expense.kind),
+    place: readText(p, P.expense.place),
+    share: readText(p, P.expense.share) || SPLIT,
     owner: owner || config.ownerName,
     author: readText(p, P.author),
     createdTime: page.created_time || "",
@@ -806,7 +825,7 @@ function expenseInScope(item, config) {
 async function listExpenses(url, env) {
   const config = await getConfig(env);
   const range = monthRange(url.searchParams.get("month"));
-  if (!config.categories.length) return { month: range.month, records: [], total: 0, byCategory: {}, byOwner: {} };
+  if (!config.categories.length) return { month: range.month, records: [], total: 0, byCategory: {}, byKind: {}, byOwner: {}, byShare: {}, balance: {} };
 
   const P = props(env);
   const pages = await notionQueryAll(env, env.NOTION_EXPENSE_DB_ID, {
@@ -823,14 +842,42 @@ async function listExpenses(url, env) {
     .filter(r => expenseInScope(r, config))
     .sort((a, b) => b.date.localeCompare(a.date) || b.createdTime.localeCompare(a.createdTime));
 
-  const byCategory = {}, byOwner = {};
+  const byCategory = {}, byKind = {}, byOwner = {};
   let total = 0;
   for (const r of records) {
     total += r.amount;
     byCategory[r.category] = (byCategory[r.category] || 0) + r.amount;
+    if (r.kind) byKind[r.kind] = (byKind[r.kind] || 0) + r.amount;
     byOwner[r.owner] = (byOwner[r.owner] || 0) + r.amount;
   }
-  return { month: range.month, records, total, byCategory, byOwner };
+  const { byShare, balance } = settle(records, peopleOf(config));
+  return { month: range.month, records, total, byCategory, byKind, byOwner, byShare, balance };
+}
+
+// 누구 몫 기준 정산.
+// byShare: 각자 부담해야 할 금액. '반반'은 인원수로 나누고, 나누어떨어지지 않는 1원 단위는 낸 사람이 부담.
+// balance: 낸 돈 - 부담할 돈. +면 받을 돈, -면 줄 돈.
+function settle(records, people) {
+  const byShare = Object.fromEntries(people.map(n => [n, 0]));
+  const paid = Object.fromEntries(people.map(n => [n, 0]));
+  const n = people.length || 1;
+  for (const r of records) {
+    paid[r.owner] = (paid[r.owner] || 0) + r.amount;
+    if (r.share && r.share !== SPLIT) {
+      byShare[r.share] = (byShare[r.share] || 0) + r.amount;
+      continue;
+    }
+    const base = Math.floor(r.amount / n);
+    const rest = r.amount - base * n;
+    for (const name of people) byShare[name] += base;
+    const restTo = people.includes(r.owner) ? r.owner : people[0];
+    if (restTo !== undefined) byShare[restTo] += rest;
+  }
+  const balance = {};
+  for (const name of new Set([...Object.keys(byShare), ...Object.keys(paid)])) {
+    balance[name] = (paid[name] || 0) - (byShare[name] || 0);
+  }
+  return { byShare, balance };
 }
 
 async function loadExpenseInScope(env, config, id) {
@@ -863,6 +910,19 @@ function expenseFields(body, config, env, { create }) {
   if (create || body.category !== undefined) {
     if (!config.categories.includes(body.category)) throw httpError(400, "공유된 카테고리를 골라 주세요.");
     out[P.expense.subject] = selectProp(body.category);
+  }
+  if (create || body.place !== undefined) {
+    out[P.expense.place] = nameProp(clean(body.place, 100));
+  }
+  if (body.kind !== undefined && body.kind !== null) {
+    const kind = clean(body.kind, 40);
+    if (kind && !config.expenseKinds.includes(kind)) throw httpError(400, "분류를 확인해 주세요.");
+    out[P.expense.kind] = selectProp(kind);
+  }
+  if (create || body.share !== undefined) {
+    const share = clean(body.share, 40) || SPLIT;
+    if (share !== SPLIT && !validPerson(share, config)) throw httpError(400, "누구 몫인지 확인해 주세요.");
+    out[P.expense.share] = selectProp(share);
   }
   if (create && P.expense.done) out[P.expense.done] = { checkbox: true };
   return out;
