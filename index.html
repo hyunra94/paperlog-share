@@ -86,6 +86,10 @@ button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer;-w
 .chips span{display:block;text-align:center;padding:9px 6px;border:1.5px solid var(--line);border-radius:12px;background:var(--card);font-family:'Gaegu';font-size:19px}
 .chips input:checked+span{background:var(--yellow)}
 .chips input:disabled+span{opacity:.6}
+.statusChips{display:flex;flex-wrap:wrap;gap:6px}
+.statusChips button{padding:6px 11px;border:1.5px solid var(--line);border-radius:999px;background:var(--card);font-family:'Gaegu';font-size:17px;color:inherit}
+.statusChips button.on{background:var(--yellow)}
+.statusChips button:disabled{opacity:.6}
 .hideCheck{display:flex;gap:8px;align-items:center;padding:10px 12px;border:1.5px dashed var(--line);border-radius:12px;font-size:15px}
 .hideCheck input{width:20px;height:20px;accent-color:#8a4b4b}
 .hideCheck small{color:var(--sub)}
@@ -208,6 +212,7 @@ button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer;-w
         <label><input type="radio" name="kind" value="일정" checked><span>📅 일정</span></label>
         <label><input type="radio" name="kind" value="하자·AS"><span>🔧 하자·AS</span></label>
       </div>
+      <div class="field" id="asStatusField" hidden><label>상태 (선택 · 방문예정만 달력에도 보여요)</label><div class="statusChips" id="asStatus"></div></div>
       <div class="field"><label>제목</label><input name="title" required maxlength="200"></div>
       <div class="row2">
         <div class="field"><label>날짜</label><input name="date" type="date" required></div>
@@ -505,8 +510,25 @@ button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer;-w
 
   /* ---------- 일정 시트 ---------- */
   let editingSchedule = null;
+  // 하자·AS 상태: 제목 맨 앞 "[상태]"로 저장 (공백 없이). 하나만 고르거나 안 골라도 됨.
+  const AS_STATUSES = ['접수', '방문예정', '처리중', '교체완료', '완료'];
+  let asStatus = '', asExtra = '';
+  function splitStatus(title) {
+    const m = /^\s*\[([^\]]{1,20})\]\s*/.exec(title || '');
+    return m ? { status: m[1].trim(), rest: title.slice(m[0].length) } : { status: '', rest: title || '' };
+  }
+  function renderAsStatus(disabled) {
+    const list = asExtra && !AS_STATUSES.includes(asExtra) ? [...AS_STATUSES, asExtra] : AS_STATUSES;
+    $('#asStatus').innerHTML = list.map(s => `<button type="button" data-status="${esc(s)}" class="${s === asStatus ? 'on' : ''}"${disabled ? ' disabled' : ''}>${esc(s)}</button>`).join('');
+  }
+  $('#asStatus').addEventListener('click', e => {
+    const b = e.target.closest('[data-status]'); if (!b || b.disabled) return;
+    asStatus = asStatus === b.dataset.status ? '' : b.dataset.status;
+    renderAsStatus(false);
+  });
   function setKindUi(kind) {
     const as = kind === '하자·AS';
+    $('#asStatusField').hidden = !as;
     $('#memoLabel').textContent = as ? '상황 메모 (증상, 접수번호, 기사님 연락처, 처리 결과 등)' : '메모 (같이 보는 내용)';
     $('#scheduleForm').elements.title.placeholder = as ? '예: 욕실 실리콘 하자 접수' : '';
   }
@@ -521,7 +543,10 @@ button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer;-w
     f.hidden.checked = Boolean(item?.hidden);
     fillSelect(f.owner, people().map(n => ({ value: n, label: n === state.me.name ? `${n} (나)` : n })), item ? item.owner : state.me.name);
     f.kind.value = kind; setKindUi(kind);
-    f.title.value = item?.title || '';
+    const split = kind === '하자·AS' ? splitStatus(item?.title || '') : { status: '', rest: item?.title || '' };
+    asStatus = split.status; asExtra = split.status;
+    renderAsStatus(!editable);
+    f.title.value = split.rest;
     f.date.value = item?.date || preset.date || state.selected;
     f.time.value = item?.time || '';
     f.endDate.value = item && item.endDate !== item.date ? item.endDate : '';
@@ -539,6 +564,8 @@ button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer;-w
     const f = e.target.elements;
     const body = { kind: f.kind.value, title: f.title.value.trim(), date: f.date.value, time: f.time.value, endDate: f.endDate.value, memo: f.memo.value, owner: f.owner.value };
     if (state.me.admin) body.hidden = f.hidden.checked;
+    if (body.kind === '하자·AS' && asStatus) body.title = `[${asStatus}]${splitStatus(body.title).rest.trim()}`;
+    if (!body.title) return toast('제목을 입력해 주세요.');
     if (!body.date) return toast('날짜를 골라 주세요.');
     if (body.endDate && body.endDate < body.date) return toast('끝나는 날이 시작일보다 빨라요.');
     try {

@@ -19,7 +19,7 @@ const CONFIG_KEY = "config";
 const RANGE_LOOKBACK_DAYS = 60;
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
 
@@ -53,9 +53,22 @@ export default {
       }
 
       if (path === "/api/schedules" && method === "GET") return json({ ok: true, schedules: await listSchedules(url, env, session) }, 200, cors);
-      if (path === "/api/schedules" && method === "POST") return json({ ok: true, item: await createSchedule(request, env, session) }, 200, cors);
-      if (path === "/api/schedules" && method === "PATCH") return json({ ok: true, item: await updateSchedule(request, env, session) }, 200, cors);
-      if (path === "/api/schedules" && method === "DELETE") return json({ ok: true, ...(await deleteSchedule(request, env, session)) }, 200, cors);
+      // 일정·하자·AS를 저장하면 다른 사람에게 바로 알림 (저장 응답은 기다리지 않음)
+      if (path === "/api/schedules" && method === "POST") {
+        const item = await createSchedule(request, env, session);
+        later(ctx, notifyShared(env, session, "add", item));
+        return json({ ok: true, item }, 200, cors);
+      }
+      if (path === "/api/schedules" && method === "PATCH") {
+        const item = await updateSchedule(request, env, session);
+        later(ctx, notifyShared(env, session, "edit", item));
+        return json({ ok: true, item }, 200, cors);
+      }
+      if (path === "/api/schedules" && method === "DELETE") {
+        const res = await deleteSchedule(request, env, session);
+        later(ctx, notifyShared(env, session, "delete", res.item));
+        return json({ ok: true, id: res.id }, 200, cors);
+      }
 
       // 아침 알림: 이 기기를 등록/해제, 시험 발송
       if (path === "/api/push/subscribe" && method === "POST") return json({ ok: true, ...(await pushSubscribe(request, env, session)) }, 200, cors);
@@ -148,6 +161,12 @@ function props(env) {
 // 가계부 공유 범위 기본값: '공유' 카테고리
 function scopeName(env) { return env.SHARE_SCOPE_NAME || "공유"; }
 const KINDS = ["일정", "하자·AS"];
+// 하자·AS 기록은 일반 일정(달력·브리핑)에서 빼고, 제목 앞 [ ]에 '방문'이나 '예정'이 있는 방문 일정만 남긴다.
+// 예: [방문예정] / [방문] / [예정] → 일정에도 보임. [접수] / [교체완료] → 하자·AS 탭에만.
+function inScheduleList(it) {
+  if (it.kind !== KINDS[1]) return true;
+  return /^\s*\[[^\]]*(방문|예정)[^\]]*\]/.test(it.title || "");
+}
 const EXPENSE_KINDS = ["식비", "생활", "주거", "교통", "의료", "기타"];
 const SPLIT = "반반";
 const MEMO_MAX = 2000;
@@ -511,7 +530,7 @@ async function sharedSchedulesOn(env, config, date) {
   });
   return pages
     .map(pg => mapSchedule(pg, env, config))
-    .filter(it => !it.canceled && !it.hidden && !it.hiddenByProject && it.date && it.date <= date && (it.endDate || it.date) >= date)
+    .filter(it => !it.canceled && !it.hidden && !it.hiddenByProject && inScheduleList(it) && it.date && it.date <= date && (it.endDate || it.date) >= date)
     .map(it => ({ title: it.title, time: it.date === date ? it.time : "", endDate: it.endDate || it.date, owner: it.owner, kind: it.kind }))
     .sort((a, b) => (a.time || "").localeCompare(b.time || "") || a.title.localeCompare(b.title, "ko"));
 }
@@ -667,6 +686,68 @@ async function sendMorningBriefing(env) {
   return { sent };
 }
 
+/* ---------------- 바로 알림 ---------------- */
+
+function later(ctx, promise) {
+  const p = promise.catch(err => console.log("notify failed", err && err.message));
+  if (ctx && ctx.waitUntil) ctx.waitUntil(p);
+}
+
+const WEEK = ["일", "월", "화", "수", "목", "금", "토"];
+
+function sharedNotice(session, action, item) {
+  const noun = item.kind === KINDS[1] ? "하자·AS를" : "일정을";
+  const verb = action === "add" ? "추가했어요" : action === "edit" ? "고쳤어요" : "지웠어요";
+  let when = "";
+  if (isDate(item.date)) {
+    const [y, m, d] = item.date.split("-").map(Number);
+    when = `${m}/${d} (${WEEK[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]})`;
+    if (item.endDate && item.endDate !== item.date && isDate(item.endDate)) {
+      const [, m2, d2] = item.endDate.split("-").map(Number);
+      when += `~${m2}/${d2}`;
+    }
+  }
+  return {
+    title: `${session.name} 님이 ${noun} ${verb}`.slice(0, 80),
+    body: [when, item.time, item.title].filter(Boolean).join(" ").slice(0, 300),
+    tag: `shared:${normId(item.id)}`.slice(0, 60),
+  };
+}
+
+// 작성자 본인을 뺀 사람에게: 일과기록(sini) 알림 서버 + 이 앱에서 알림을 켠 기기
+async function notifyShared(env, session, action, item) {
+  if (!item || item.hidden || item.hiddenByProject) return { skipped: "not shared" };
+  const config = await getConfig(env);
+  const msg = sharedNotice(session, action, item);
+  const result = {};
+
+  const to = config.members.filter(m => m.siniId && m.name !== session.name).map(m => m.siniId);
+  if (to.length && env.BRIEFING_SECRET && env.SINI_NOTIFY_URL) {
+    const res = await fetch(env.SINI_NOTIFY_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-briefing-secret": env.BRIEFING_SECRET },
+      body: JSON.stringify({ action: "shared", to, ...msg }),
+    });
+    result.sini = res.status;
+  }
+
+  if (env.VAPID_PUBLIC && env.VAPID_PRIVATE) {
+    const subs = await getSubs(env);
+    const targets = subs.filter(s => s.name !== session.name);
+    const gone = new Set();
+    let sent = 0;
+    for (const s of targets) {
+      let status = 0;
+      try { status = await sendPush(s, { ...msg, url: "./" }, env); } catch { status = 0; }
+      if (status === 404 || status === 410) gone.add(s.endpoint);
+      else if (status >= 200 && status < 300) sent++;
+    }
+    if (gone.size) await env.SHARE_KV.put(PUSH_KEY, JSON.stringify(subs.filter(s => !gone.has(s.endpoint))));
+    result.push = sent;
+  }
+  return result;
+}
+
 async function listSchedules(url, env, session) {
   const config = await getConfig(env);
   const P = props(env);
@@ -698,7 +779,7 @@ async function listSchedules(url, env, session) {
 
   return pages
     .map(pg => mapSchedule(pg, env, config))
-    .filter(it => scheduleVisible(it, session) && !it.canceled && it.date && (it.endDate || it.date) >= from);
+    .filter(it => scheduleVisible(it, session) && !it.canceled && inScheduleList(it) && it.date && (it.endDate || it.date) >= from);
 }
 
 async function loadScheduleInScope(env, config, id, session) {
@@ -794,7 +875,7 @@ async function deleteSchedule(request, env, session) {
   const current = await loadScheduleInScope(env, config, body.id, session);
   if (!canEdit(current, session, config)) throw httpError(403, "내 일정이나 내가 입력한 일정만 지울 수 있어요.");
   await notion(env, `/pages/${current.id}`, "PATCH", { archived: true });
-  return { id: current.id };
+  return { id: current.id, item: current };
 }
 
 /* ---------------- 지출 ---------------- */

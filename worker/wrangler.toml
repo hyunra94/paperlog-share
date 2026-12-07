@@ -19,6 +19,7 @@ SHARE_AUTHOR_PROP = "공유 작성자"
 # 일과기록(sini) 앱 연결: 그 앱의 로그인 토큰을 이 Supabase에 확인한다. publishable 키는 공개돼도 되는 키.
 SUPABASE_URL = "https://ulrfeuafmbbobxnklnuy.supabase.co"
 SUPABASE_KEY = "sb_publishable_cSB0pp5RkvngY4VUD8as3Q_P_0X7QWn"
+SINI_NOTIFY_URL = "https://ulrfeuafmbbobxnklnuy.supabase.co/functions/v1/carelog-notify"
 
 # 아침 8시 알림(Web Push). 공개키만 여기, 개인키는 secret VAPID_PRIVATE.
 VAPID_PUBLIC = "BJ5iyvWMFL9U7Z_w2LXq3BCQVWf2vx54NEM6dEx5dyGoAN_hEuu5ZrbBU-uwfxylb2QNB-hByaf5ueQ4IWEMiM8"
