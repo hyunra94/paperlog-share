@@ -34,3 +34,9 @@ id = "13d932e208aa48e99afc5828f319a6d0"
 # 매일 08:00 KST(= 23:00 UTC) 아침 브리핑 알림
 [triggers]
 crons = ["0 23 * * *"]
+
+# 다른 사람이 공유 일정·하자AS를 바꾸면 PaperLog 앱 알림으로도 보낸다 (같은 계정 Worker끼리는 서비스 바인딩으로).
+# 두 Worker에 같은 값의 비밀값을 넣는다: 여기는 PAPERLOG_NOTIFY_KEY, paperlog Worker는 SHARE_NOTIFY_KEY
+[[services]]
+binding = "PAPERLOG"
+service = "paperlog"

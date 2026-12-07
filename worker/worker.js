@@ -719,6 +719,7 @@ function sharedNotice(session, action, item) {
 }
 
 const PAPERLOG_FRESH_MS = 10 * 60 * 1000;
+const PAPERLOG_NOTIFY_URL = "https://paperlog.hyunra94.workers.dev/api/push/shared-notify";
 
 async function notifyFromPaperLog(request, env) {
   const body = await readBody(request);
@@ -764,9 +765,25 @@ async function notifyShared(env, session, action, item) {
     result.sini = res.status;
   }
 
+  // 다른 사람이 바꿨으면 관리자(라현)의 PaperLog 앱 알림으로도 보낸다. 같은 계정 workers.dev끼리는 서비스 바인딩을 쓴다.
+  let ownerViaPaperLog = false;
+  if (!session.admin && env.PAPERLOG_NOTIFY_KEY) {
+    try {
+      const req = new Request(PAPERLOG_NOTIFY_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-share-notify-key": env.PAPERLOG_NOTIFY_KEY },
+        body: JSON.stringify({ ...msg, kind: item.kind === KINDS[1] ? "as" : "schedule" }),
+      });
+      const res = env.PAPERLOG ? await env.PAPERLOG.fetch(req) : await fetch(req);
+      result.paperlog = res.status;
+      ownerViaPaperLog = res.ok;
+    } catch (err) { result.paperlog = 0; console.log("paperlog notify failed", err && err.message); }
+  }
+
   if (env.VAPID_PUBLIC && env.VAPID_PRIVATE) {
     const subs = await getSubs(env);
-    const targets = subs.filter(s => s.name !== session.name);
+    // PaperLog로 이미 보냈으면 관리자 기기에는 겹쳐 보내지 않는다
+    const targets = subs.filter(s => s.name !== session.name && !(ownerViaPaperLog && s.admin));
     const gone = new Set();
     let sent = 0;
     for (const s of targets) {
