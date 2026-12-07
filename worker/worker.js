@@ -39,6 +39,10 @@ export default {
       }
       if (path === "/api/push/key" && method === "GET") return json({ ok: true, key: env.VAPID_PUBLIC || "" }, 200, cors);
 
+      // PaperLog 본 앱(Notion에 직접 저장)이 저장 직후 부르는 알림 창구.
+      // 비밀값 없이 받되, 내용은 서버가 Notion에서 직접 읽어 만들고 '방금 바뀐 공유 일정'에만, 한 번만 보낸다.
+      if (path === "/api/notify-paperlog" && method === "POST") return json({ ok: true, ...(await notifyFromPaperLog(request, env)) }, 200, cors);
+
       const session = await getSession(request, env);
       if (!session) return json({ ok: false, error: "로그인이 필요해요." }, 401, cors);
 
@@ -712,6 +716,35 @@ function sharedNotice(session, action, item) {
     body: [when, item.time, item.title].filter(Boolean).join(" ").slice(0, 300),
     tag: `shared:${normId(item.id)}`.slice(0, 60),
   };
+}
+
+const PAPERLOG_FRESH_MS = 10 * 60 * 1000;
+
+async function notifyFromPaperLog(request, env) {
+  const body = await readBody(request);
+  const action = ["add", "edit", "delete"].includes(body.action) ? body.action : "edit";
+  const id = normId(clean(body.id, 64));
+  if (!/^[0-9a-f]{32}$/.test(id)) throw httpError(400, "id가 필요해요.");
+
+  let page;
+  try { page = await notion(env, `/pages/${id}`); } catch { throw httpError(404, "일정을 찾지 못했어요."); }
+  if (normId(page.parent?.data_source_id) !== normId(env.NOTION_SCHEDULE_DB_ID)) throw httpError(404, "공유된 일정이 아니에요.");
+  const gone = Boolean(page.archived || page.in_trash);
+  if ((action === "delete") !== gone) return { skipped: "state mismatch" };
+
+  const edited = Date.parse(page.last_edited_time || "");
+  if (!edited || Date.now() - edited > PAPERLOG_FRESH_MS) return { skipped: "not recent" };
+
+  // 같은 수정에 두 번 보내지 않기
+  const key = `ntf:${id}`;
+  const stamp = `${action}:${page.last_edited_time}`;
+  if ((await env.SHARE_KV.get(key)) === stamp) return { skipped: "already sent" };
+  await env.SHARE_KV.put(key, stamp, { expirationTtl: 86400 });
+
+  const config = await getConfig(env);
+  const item = mapSchedule(page, env, config);
+  const writer = { name: config.ownerName, admin: true };
+  return { sent: await notifyShared(env, writer, action, item) };
 }
 
 // 작성자 본인을 뺀 사람에게: 일과기록(sini) 알림 서버 + 이 앱에서 알림을 켠 기기
